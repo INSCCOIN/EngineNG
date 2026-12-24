@@ -46,6 +46,22 @@ fn main() {
             }
         }
     }
+    for ns in engineng_core::fleet::cars(&c) {
+        for (p, l) in engineng_core::drivetrain::Preset::ALL {
+            let e = engineng_core::design::EngineDesign::default();
+            let donor = donor_from_design(&e, &engineng_core::sim::simulate(&e).unwrap());
+            let d = engineng_core::drivetrain::Drivetrain::preset(p, "d".into(), "D".into(), engineng_core::design::Item::Design(e.id));
+            match engineng_core::fleet::fit_car(&c, ns, &d, &d.plan().unwrap(), &donor) {
+                Ok(b) => {
+                    println!("CAR {ns} {l}: {} parts, picks {:?}", b.parts.len(), b.picks);
+                    if p == engineng_core::drivetrain::Preset::Awd {
+                        println!("{}", jbeam::to_string(&b.parts[&b.picks[0].1]["powertrain"]));
+                    }
+                }
+                Err(e) => println!("CAR {ns} {l}: skipped, {e}"),
+            }
+        }
+    }
     println!("{fits:?}\ndonor errors: {errs:?}\nbad: {bad}");
     std::process::exit((bad > 0) as i32);
 }

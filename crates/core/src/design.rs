@@ -162,17 +162,7 @@ impl EngineDesign {
     }
 }
 
-/// A design or an existing part, aimed at one recipient part.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Target {
-    pub namespace: String,
-    pub host_part: String,
-    pub item: Item,
-    /// Set by the user after driving it.
-    #[serde(default)]
-    pub verified: bool,
-}
-
+/// Where an engine comes from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Item {
     Design(String),
@@ -183,7 +173,7 @@ pub enum Item {
 #[serde(default)]
 pub struct Library {
     pub engines: Vec<EngineDesign>,
-    pub targets: Vec<Target>,
+    pub drivetrains: Vec<crate::drivetrain::Drivetrain>,
 }
 
 impl Library {
@@ -202,7 +192,7 @@ impl Library {
         let base = slug(name);
         let mut id = base.clone();
         let mut n = 2;
-        while self.engines.iter().any(|e| e.id == id) {
+        while self.engines.iter().any(|e| e.id == id) || self.drivetrains.iter().any(|d| d.id == id) {
             id = format!("{base}_{n}");
             n += 1;
         }

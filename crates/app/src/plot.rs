@@ -28,7 +28,7 @@ pub fn draw(ui: &mut Ui, c: &Chart, redline: f64, hover: &mut Option<f64>) {
     let (Some(first), Some(last)) = (c.points.first(), c.points.last()) else { return };
     let (x0, x1) = (first.0.min(0.0), last.0);
     let lo = c.points.iter().map(|p| p.1).fold(0.0, f64::min);
-    let hi = c.points.iter().map(|p| p.1).fold(0.0, f64::max).max(1e-3);
+    let hi = c.points.iter().map(|p| p.1).fold(0.0, f64::max).max(1.0);
     let ys = nice(hi - lo, 4.0);
     let (y0, y1) = ((lo / ys).floor() * ys, (hi / ys).ceil() * ys);
     let sx = |x: f64| area.left() + ((x - x0) / (x1 - x0)) as f32 * area.width();

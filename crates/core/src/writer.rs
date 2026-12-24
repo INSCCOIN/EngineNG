@@ -1,6 +1,6 @@
 //! Writes everything as one unpacked mod. Only files listed in our own
 //! manifest are ever replaced or deleted.
-use crate::{jbeam, transplant::{Fit, Graft}};
+use crate::{fleet::CarBuild, jbeam};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::io;
@@ -34,23 +34,28 @@ fn manifest(root: &Path) -> Vec<String> {
         .map(String::from).collect()
 }
 
-/// Write the mod. Returns the number of parts files.
-pub fn build(user: &Path, grafts: &[Graft]) -> io::Result<usize> {
+/// Write the mod: parts, ready-made configurations and the in-game script.
+pub fn build(user: &Path, cars: &[CarBuild]) -> io::Result<()> {
     if !user.is_dir() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "the BeamNG user folder does not exist"));
     }
     let root = mod_path(user);
     let mut files: BTreeMap<String, String> = BTreeMap::new();
     let mut by_ns: BTreeMap<&str, Map<String, Value>> = BTreeMap::new();
-    for g in grafts.iter().filter(|g| g.fit != Fit::Unsupported) {
-        by_ns.entry(&g.namespace).or_default().extend(g.parts.clone());
-    }
-    let n = by_ns.len();
-    for (ns, parts) in by_ns {
-        if !crate::scan::safe_name(ns) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad vehicle folder name: {ns}")));
+    for c in cars {
+        if !crate::scan::safe_name(&c.namespace) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad vehicle folder name: {}", c.namespace)));
         }
-        files.insert(format!("vehicles/{ns}/engineng/engineng_parts.jbeam"), jbeam::to_string(&Value::Object(parts)));
+        by_ns.entry(&c.namespace).or_default().extend(c.parts.clone());
+        let base = format!("vehicles/{}", c.namespace);
+        files.insert(format!("{base}/engineng_{}.pc", c.design), jbeam::to_string(&c.config));
+        files.insert(
+            format!("{base}/info_engineng_{}.json", c.design),
+            jbeam::to_string(&json!({ "Configuration": c.title, "Config Type": "Custom", "Description": "Made with EngineNG" })),
+        );
+    }
+    for (ns, parts) in by_ns {
+        files.insert(parts_file(ns), jbeam::to_string(&Value::Object(parts)));
     }
     files.insert("lua/ge/extensions/engineng.lua".into(), LUA_EXT.into());
     files.insert("scripts/engineng/modScript.lua".into(), LUA_BOOT.into());
@@ -71,14 +76,22 @@ pub fn build(user: &Path, grafts: &[Graft]) -> io::Result<usize> {
         }
     }
     write_atomic(&root.join(MANIFEST), json!({ "files": files.keys().collect::<Vec<_>>() }).to_string().as_bytes())?;
-    Ok(n)
+    Ok(())
 }
 
-/// Ask the in-game extension to fit a part to the current vehicle.
-pub fn request_apply(user: &Path, id: u64, g: &Graft) -> io::Result<()> {
-    let files: Vec<String> = vec![format!("/vehicles/{}/engineng/engineng_parts.jbeam", g.namespace)];
-    let v = json!({ "id": id, "namespace": g.namespace, "slot": g.slot, "part": g.part, "files": files });
-    write_atomic(&user.join("engineng").join("apply.json"), v.to_string().as_bytes())
+fn parts_file(ns: &str) -> String {
+    format!("vehicles/{ns}/engineng/engineng_parts.jbeam")
+}
+
+/// Ask the in-game extension to fit a design to whatever car is being driven.
+pub fn request_apply(user: &Path, id: u64, cars: &[CarBuild]) -> io::Result<()> {
+    let mut map = Map::new();
+    for c in cars {
+        let slots: Vec<Value> = c.picks.iter().map(|(s, p)| json!({ "slot": s, "part": p })).collect();
+        map.insert(c.namespace.clone(), json!({ "slots": slots, "files": [format!("/{}", parts_file(&c.namespace))] }));
+    }
+    let title = cars.first().map_or("", |c| &c.title);
+    write_atomic(&user.join("engineng").join("apply.json"), json!({ "id": id, "title": title, "cars": map }).to_string().as_bytes())
 }
 
 /// The game's answer to request `id`, once there is one.

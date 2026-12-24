@@ -1,5 +1,5 @@
 -- EngineNG in-game side. Watches for a request from the desktop app, fits the
--- requested part to the player's vehicle, and respawns it.
+-- requested drivetrain to the player's vehicle, and respawns it.
 local M = {}
 
 local REQUEST = "/engineng/apply.json"
@@ -43,22 +43,34 @@ local function apply(req)
   if not veh then return false, "Spawn a vehicle first." end
 
   local model = veh:getJBeamFilename()
-  if req.namespace ~= "common" and model ~= req.namespace then
-    return false, "This part is for '" .. tostring(req.namespace) .. "', but you are in '" .. tostring(model) .. "'."
-  end
+  local car = req.cars and req.cars[model]
+  if not car then return false, "'" .. tostring(model) .. "' was not part of the last build." end
 
   local data = extensions.core_vehicle_manager.getVehicleData(veh:getID())
-  if not data or not data.config then return false, "Could not read this vehicle's configuration." end
+  if not data or not data.config or not data.config.partsTree then
+    return false, "Could not read this vehicle's configuration."
+  end
 
   local config = deepcopy(data.config)
-  local node = config.partsTree and findSlot(config.partsTree, req.slot)
-  if not node then return false, "This vehicle has no '" .. tostring(req.slot) .. "' slot." end
+  -- Find every slot before changing any, so a miss leaves the car alone.
+  local nodes = {}
+  for i, pick in ipairs(car.slots) do
+    nodes[i] = findSlot(config.partsTree, pick.slot)
+    -- The first slot holds the engine. The rest only exist in some setups.
+    if i == 1 and not nodes[i] then
+      return false, "This vehicle has no '" .. tostring(pick.slot) .. "' slot."
+    end
+  end
 
-  refreshParts(req.files)
-  node.chosenPartName = req.part
-  node.children = nil -- let the game fill in the new part's own defaults
+  refreshParts(car.files)
+  for i, pick in ipairs(car.slots) do
+    if nodes[i] then
+      nodes[i].chosenPartName = pick.part
+      nodes[i].children = nil -- let the game fill in the new part's defaults
+    end
+  end
   veh:respawn(serialize(config))
-  return true, "Fitted " .. req.part
+  return true, "Fitted " .. tostring(req.title)
 end
 
 local function onUpdate(dtReal)

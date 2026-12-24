@@ -72,7 +72,17 @@ pub struct Catalog {
     pub parts: Vec<Part>,
     pub vehicles: BTreeMap<String, String>,
     pub problems: Vec<String>,
+    /// Each car's default saved configuration.
+    pub configs: BTreeMap<String, Config>,
     index: HashMap<(String, String), usize>,
+}
+
+/// The bits of a `.pc` file we use.
+#[derive(Debug, Clone, Default)]
+pub struct Config {
+    pub main_part: Option<String>,
+    pub parts: serde_json::Map<String, Value>,
+    pub raw: Value,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -170,6 +180,9 @@ fn namespace_of(path: &str) -> Option<String> {
 struct Loaded {
     parts: Vec<Part>,
     vehicles: Vec<(String, String)>,
+    /// (car, configuration file name) named by info.json as the default.
+    default_pc: Vec<(String, String)>,
+    configs: Vec<((String, String), Config)>,
     problems: Vec<String>,
 }
 
@@ -178,9 +191,22 @@ fn ingest(out: &mut Loaded, source: usize, label: &str, path: &str, bytes: &[u8]
     let text = jbeam::decode(bytes);
     if path.to_lowercase().ends_with("info.json") {
         if let Ok(v) = jbeam::parse(&text) {
+            if let Some(pc) = v.get("default_pc").and_then(Value::as_str) {
+                out.default_pc.push((ns.clone(), pc.trim_end_matches(".pc").to_lowercase()));
+            }
             if let Some(n) = v.get("Name").and_then(Value::as_str) {
                 let brand = v.get("Brand").and_then(Value::as_str).unwrap_or("");
                 out.vehicles.push((ns, format!("{brand} {n}").trim().to_string()));
+            }
+        }
+        return;
+    }
+    if path.to_lowercase().ends_with(".pc") {
+        let stem = path.rsplit('/').next().unwrap_or("").to_lowercase();
+        if let Ok(raw) = jbeam::parse(&text) {
+            if let Some(Value::Object(parts)) = raw.get("parts") {
+                let main_part = raw.get("mainPartName").and_then(Value::as_str).map(String::from);
+                out.configs.push(((ns, stem.trim_end_matches(".pc").to_string()), Config { main_part, parts: parts.clone(), raw }));
             }
         }
         return;
@@ -217,7 +243,7 @@ fn ingest(out: &mut Loaded, source: usize, label: &str, path: &str, bytes: &[u8]
 
 fn wanted(path: &str) -> bool {
     let l = path.to_lowercase();
-    l.starts_with("vehicles/") && (l.ends_with(".jbeam") || (l.ends_with("/info.json") && l.matches('/').count() == 2))
+    l.starts_with("vehicles/") && (l.ends_with(".jbeam") || ((l.ends_with("/info.json") || l.ends_with(".pc")) && l.matches('/').count() == 2))
 }
 
 fn load_zip(idx: usize, src: &Source) -> Loaded {
@@ -338,7 +364,11 @@ pub fn scan_sources(sources: Vec<Source>, progress: impl Fn(usize, usize) + Sync
     // Source order decides overrides: later mods replace same-named parts.
     results.sort_by_key(|r| r.0);
     let mut cat = Catalog { sources, ..Default::default() };
+    let mut default_pc = BTreeMap::new();
+    let mut configs = BTreeMap::new();
     for (_, l) in results {
+        default_pc.extend(l.default_pc);
+        configs.extend(l.configs);
         cat.problems.extend(l.problems);
         cat.vehicles.extend(l.vehicles);
         for p in l.parts {
@@ -349,6 +379,13 @@ pub fn scan_sources(sources: Vec<Source>, progress: impl Fn(usize, usize) + Sync
                 cat.index.insert(key, cat.parts.len());
                 cat.parts.push(p);
             }
+        }
+    }
+    for ((ns, name), c) in configs {
+        let is_default = default_pc.get(&ns) == Some(&name);
+        // Without a named default, the first configuration will do.
+        if is_default || !cat.configs.contains_key(&ns) {
+            cat.configs.insert(ns, c);
         }
     }
     let specs: Vec<(String, String)> = cat.parts.iter().map(|p| physics::spec(&cat, p)).collect();

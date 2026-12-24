@@ -1,4 +1,4 @@
-use engineng_core::{design::*, jbeam, physics, scan::*, sim, transplant::*, writer};
+use engineng_core::{design::*, drivetrain::*, fleet, jbeam, physics, scan::*, sim, transplant::*, writer};
 use serde_json::Value;
 use std::io::Write;
 use std::path::PathBuf;
@@ -153,9 +153,8 @@ fn gearbox_swap_carries_sliders() {
 }
 
 #[test]
-fn design_builds_and_rebuild_cleans_up() {
-    let (p, c) = install("build");
-    let user = p.user.unwrap();
+fn design_replaces_power_only() {
+    let (_, c) = install("build");
     let d = EngineDesign::default();
     let r = sim::simulate(&d).unwrap();
     let donor = donor_from_design(&d, &r);
@@ -167,20 +166,142 @@ fn design_builds_and_rebuild_cleans_up() {
     assert_eq!(m["soundConfig"]["sampleName"], "I4");
     assert!(m["mainEngine"].get("turbocharger").is_none());
 
-    assert_eq!(writer::build(&user, &[g.clone()]).unwrap(), 1);
+}
+
+/// A complete car whose rear axle lives outside the engine slot.
+const SEDAN: &str = r#"{
+"sedan":{"slotType":"main","information":{"name":"Sedan"},
+  "slots":[["type","default","description"],["sedan_engine","sedan_engine_i4","Engine"],["sedan_diff_R","","Rear diff"],["sedan_tank","sedan_tank","Tank"]]},
+"sedan_engine_i4":{"slotType":"sedan_engine","information":{"name":"I4"},
+  "slots":[["type","default","description"],["sedan_trans","sedan_trans_auto","Transmission"]],
+  "powertrain":[["type","name","inputName","inputIndex"],["combustionEngine","mainEngine","dummy",0]],
+  "mainEngine":{"torque":[["rpm","torque"],[0,0],[5000,150]],"energyStorage":"mainTank","torqueReactionNodes:":["a","b","c"]},"nodes":[["id","posX","posY","posZ"],["a",0,0,0]]},
+"sedan_trans_auto":{"slotType":"sedan_trans","information":{"name":"4A"},
+  "controller":[["fileName"],["viscotronic",{"transfercaseName":"transfercase"}],["unrelated",{"x":1}]],
+  "powertrain":[["type","name","inputName","inputIndex"],["torqueConverter","torqueConverter","mainEngine",1],["automaticGearbox","gearbox","torqueConverter",1],["splitShaft","transfercase","gearbox",1,{"splitType":"viscous"}]],
+  "gearbox":{"gearRatios":[-2,0,3,1],"gearboxNode:":"tra1"},"torqueConverter":{"converterDiameter":0.3},"nodes":[["id","posX","posY","posZ"],["tra1",0,1,0]]},
+"sedan_trans_man":{"slotType":"sedan_trans","information":{"name":"5M"},
+  "powertrain":[["type","name","inputName","inputIndex"],["frictionClutch","clutch","mainEngine",1],["manualGearbox","gearbox","clutch",1]],"gearbox":{"gearRatios":[-3,0,3,1],"gearboxNode:":"tram"},"nodes":[["id","posX","posY","posZ"],["tram",0,1,0]]},
+"sedan_diff_R_open":{"slotType":"sedan_diff_R","information":{"name":"Open"},
+  "slots":[["type","default","description"],["sedan_shafts_R","sedan_shafts_R","Halfshafts"]],
+  "powertrain":[["type","name","inputName","inputIndex"],["shaft","driveshaft","gearbox",1,{"breakTriggerBeam":"ds"}],["differential","differential_R","driveshaft",1,{"diffType":"open","gearRatio":3}]],"beams":[["id1:","id2:"],["a","tra1"]]},
+"sedan_shafts_R":{"slotType":"sedan_shafts_R","information":{"name":"Shafts"},
+  "powertrain":[["type","name","inputName","inputIndex"],["shaft","wheelaxleRL","differential_R",1,{"connectedWheel":"RL","breakTriggerBeam":"axle_RL"}],["shaft","wheelaxleRR","differential_R",2,{"connectedWheel":"RR","breakTriggerBeam":"axle_RR"}]]},
+"sedan_tank":{"slotType":"sedan_tank","information":{"name":"Tank"},"mainTank":{"energyType":"gasoline","fuelCapacity":50}}
+}"#;
+const SEDAN_PC: &str = r#"{"format":2,"mainPartName":"sedan","model":"sedan","parts":{"sedan_trans":"sedan_trans_man","sedan_diff_R":"sedan_diff_R_open","sedan_paint":"red"},"vars":{"$x":1}}"#;
+
+/// Load a build the way the game would and follow power to each wheel.
+fn driven_wheels(c: &fleet::CarBuild) -> Vec<String> {
+    let mut rows = std::collections::BTreeMap::new();
+    let car = jbeam::parse(SEDAN).unwrap();
+    let find = |n: &str| c.parts.get(n).or_else(|| car.get(n)).cloned();
+    let chosen = c.config["parts"].as_object().unwrap().clone();
+    let mut todo = vec![car["sedan"].clone()];
+    while let Some(b) = todo.pop() {
+        for (ty, name, input, _) in powertrain(&b) {
+            let wheel = b["powertrain"].as_array().unwrap().iter().find(|r| r[1] == *name).unwrap()[4]["connectedWheel"].as_str().map(String::from);
+            assert!(rows.insert(name.clone(), (ty, input, wheel)).is_none(), "duplicate device {name}");
+        }
+        for s in slots(&b) {
+            let n = chosen_part(&chosen, &s);
+            if n.is_empty() { continue }
+            let p = find(n).unwrap_or_else(|| panic!("missing part {n}"));
+            assert!(s.allow.iter().any(|a| p["slotType"] == **a), "{n} does not fit {}", s.name);
+            todo.push(p);
+        }
+    }
+    let mut out: Vec<String> = rows.iter().filter_map(|(_, r)| {
+        let wheel = r.2.clone()?;
+        let mut at = r.1.clone();
+        while at != "mainEngine" { at = rows.get(&at).unwrap_or_else(|| panic!("no device {at}")).1.clone(); }
+        Some(wheel)
+    }).collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn every_layout_reaches_its_wheels_in_a_full_car() {
+    let d = tmp("sedan");
+    zip_of(&d.join("game/content/vehicles/sedan.zip"), &[
+        ("vehicles/sedan/a.jbeam", SEDAN), ("vehicles/sedan/base.pc", SEDAN_PC),
+        ("vehicles/sedan/aaa.pc", r#"{"parts":{"sedan_trans":"sedan_trans_auto"}}"#),
+        ("vehicles/sedan/info.json", r#"{"Name":"Sedan","default_pc":"base"}"#),
+    ]);
+    let user = d.join("user");
+    std::fs::create_dir_all(&user).unwrap();
+    let p = engineng_core::install::Paths { game: Some(d.join("game")), user: Some(user.clone()) };
+    let cat = scan(&p, |_, _| {});
+    assert_eq!(fleet::cars(&cat), ["sedan"]);
+    let e = EngineDesign { fuel: Fuel::Diesel, lambda: 1.4, compression: 17.0, redline_rpm: 4500.0, ..Default::default() };
+    let donor = donor_from_design(&e, &sim::simulate(&e).unwrap());
+    let mut last = None;
+    for (preset, want) in [(Preset::Rwd, vec!["RL", "RR"]), (Preset::Fwd, vec!["FL", "FR"]), (Preset::Awd, vec!["FL", "FR", "RL", "RR"]),
+        (Preset::FourWheel, vec!["FL", "FR", "RL", "RR"]), (Preset::MidRwd, vec!["RL", "RR"]), (Preset::RearRwd, vec!["RL", "RR"])] {
+        let t = Drivetrain::preset(preset, "my_design".into(), "My design".into(), Item::Design(e.id.clone()));
+        let (ok, skipped) = fleet::fit_all(&cat, &t, &donor, |_, _| {}).unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(driven_wheels(&ok[0]), want, "{preset:?}");
+        last = Some((preset, ok));
+        if preset == Preset::Fwd {
+            // Diff and halfshafts are both replaced; the first loads the second.
+            let c = &last.as_ref().unwrap().1[0];
+            let get = |slot: &str| c.picks.iter().find(|x| x.0 == slot).unwrap().1.clone();
+            assert_eq!(c.parts[&get("sedan_diff_R")]["slots"][1][1], get("sedan_shafts_R"));
+        }
+        if preset == Preset::Awd {
+            let c = &last.as_ref().unwrap().1[0];
+            let m = &c.parts[&c.picks[0].1];
+            // The manual box in the car's own setup is what gets replaced.
+            assert_eq!(m["gearbox"]["gearboxNode:"], "tram");
+            assert_eq!(m["mainEngine"]["torqueReactionNodes:"][0], "a");
+            assert_eq!(c.config["parts"]["sedan_paint"], "red");
+            assert!(c.config["parts"].get("sedan_trans").is_none());
+            let tank = c.picks.iter().find(|x| x.0 == "sedan_tank").unwrap();
+            assert_eq!(c.parts[&tank.1]["mainTank"]["energyType"], "diesel");
+        }
+    }
+    let (_, ok) = last.unwrap();
+    writer::build(&user, &ok).unwrap();
     let root = writer::mod_path(&user);
-    let f = root.join("vehicles/compact/engineng/engineng_parts.jbeam");
-    let back = jbeam::parse(&std::fs::read_to_string(&f).unwrap()).unwrap();
-    assert_eq!(back, Value::Object(g.parts.clone()));
-    // A file of the user's own in the folder survives; ours does not.
+    let f = root.join("vehicles/sedan/engineng/engineng_parts.jbeam");
+    assert_eq!(jbeam::parse(&std::fs::read_to_string(&f).unwrap()).unwrap(), Value::Object(ok[0].parts.clone()));
+    assert!(root.join("vehicles/sedan/engineng_my_design.pc").is_file());
     std::fs::write(root.join("mine.txt"), "x").unwrap();
     writer::build(&user, &[]).unwrap();
-    assert!(!f.exists() && root.join("mine.txt").exists());
-
-    writer::request_apply(&user, 7, &g).unwrap();
+    assert!(!f.exists() && !root.join("vehicles/sedan/engineng_my_design.pc").exists() && root.join("mine.txt").exists());
+    writer::request_apply(&user, 7, &ok).unwrap();
     assert_eq!(writer::apply_status(&user, 7), None);
     std::fs::write(user.join("engineng/status.json"), r#"{"id":7,"ok":true,"message":"hi"}"#).unwrap();
     assert_eq!(writer::apply_status(&user, 7), Some((true, "hi".into())));
+}
+
+#[test]
+fn graph_rules() {
+    let item = Item::Design("e".into());
+    for (p, _) in Preset::ALL {
+        assert!(Drivetrain::preset(p, "a".into(), "A".into(), item.clone()).plan().is_ok(), "{p:?}");
+    }
+    let mut d = Drivetrain::preset(Preset::Rwd, "a".into(), "A".into(), item);
+    let id = |d: &Drivetrain, role| d.nodes.iter().find(|n| n.block.role() == role).unwrap().id;
+    let g = id(&d, 2);
+    // Changing the gearbox type swaps, removes and re-inserts the coupling.
+    for (kind, want) in [(GearKind::Automatic, Some("Torque converter")), (GearKind::DualClutch, None), (GearKind::Manual, Some("Clutch")), (GearKind::Cvt, Some("Torque converter"))] {
+        d.node_mut(g).unwrap().block = Block::gearbox(kind);
+        d.match_coupling(g);
+        assert_eq!(d.plan().unwrap().coupling.map(|c| c.title()), want, "{kind:?}");
+    }
+    let w = id(&d, 5);
+    let e = id(&d, 0);
+    assert!(d.try_link(e, 0, w).is_err());
+    assert!(d.try_link(g, 0, e).is_err());
+    d.remove(w);
+    assert!(d.node(w).is_some(), "wheels stay");
+    d.remove(g);
+    assert!(d.plan().unwrap_err().iter().any(|p| p.text == "Add a gearbox."));
+    d.nodes.clear();
+    assert!(d.plan().is_err());
 }
 
 /// Broad sanity bands against well-known production engines.

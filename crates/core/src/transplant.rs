@@ -6,9 +6,10 @@
 //! back (intakes, ECUs, turbos) are cloned too, with their physics removed.
 use crate::design::{EngineDesign, Fuel, Induction, Internals, Layout, Material};
 use crate::physics::{device_row, is_interface_key, referenced_vars, resolve, INDUCTION, SECTION_REFS};
-use crate::scan::{slots, Catalog, Kind, Part};
+use crate::scan::{powertrain, slots, Catalog, Kind, Part, Slot};
 use crate::sim::Report;
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 
 /// New physics ready to be placed in any compatible part.
 #[derive(Debug, Clone)]
@@ -171,7 +172,53 @@ fn is_power_key(k: &str) -> bool {
     k.starts_with("torque") && !k.starts_with("torqueReaction") || INDUCTION.contains(&k) || k == "antiLag" || k.starts_with("revLimiter")
 }
 
+/// What was taken out of a car's own drivetrain, for reuse on the new one.
+#[derive(Debug, Clone, Default)]
+pub struct Removed {
+    /// Car-specific keys per device name, e.g. `gearboxNode:`.
+    pub interface: HashMap<String, Map<String, Value>>,
+    /// Break trigger per connected wheel or shaft name.
+    pub breaks: HashMap<String, Value>,
+    pub devices: Vec<String>,
+}
+
+/// Take every powertrain device out of a part, leaving its structure.
+/// `keep` names one device (the engine) that stays.
+pub fn strip_drivetrain(body: &mut Value, keep: &str, out: &mut Removed) {
+    let rows: Vec<(String, Option<Value>)> =
+        powertrain(body).into_iter().map(|r| (r.1, r.3.cloned())).filter(|r| r.0 != keep).collect();
+    let Some(o) = body.as_object_mut() else { return };
+    if !rows.is_empty() {
+        o.remove("powertrain");
+    }
+    for (name, opts) in rows {
+        let section = o.remove(&name);
+        for v in [&opts, &section].into_iter().flatten().filter_map(Value::as_object) {
+            if let Some(b) = v.get("breakTriggerBeam") {
+                let key = v.get("connectedWheel").and_then(Value::as_str).unwrap_or(&name);
+                out.breaks.insert(key.to_string(), b.clone());
+            }
+            let i = out.interface.entry(name.clone()).or_default();
+            i.extend(v.iter().filter(|(k, _)| is_interface_key(k) && *k != "uiName" && *k != "breakTriggerBeam").map(|(k, v)| (k.clone(), v.clone())));
+        }
+        out.devices.push(name);
+    }
+    // Controllers wired to a device that is gone (transfer case modes etc.).
+    if let Some(Value::Array(rows)) = o.get_mut("controller") {
+        let gone = |v: &Value| v.as_str().is_some_and(|s| s != keep && out.devices.iter().any(|d| d == s));
+        rows.retain(|r| {
+            let opts = r.as_array().into_iter().flatten().filter_map(Value::as_object);
+            !opts.flat_map(|o| o.values()).any(|v| gone(v) || v.as_array().is_some_and(|a| a.iter().any(gone)))
+        });
+    }
+}
+
 struct Ctx<'a> {
+    /// Replace the whole drivetrain, not only the engine.
+    whole: bool,
+    /// Parts this car actually uses per slot; falls back to slot defaults.
+    chosen: &'a Map<String, Value>,
+    removed: Removed,
     cat: &'a Catalog,
     ns: &'a str,
     device: &'a str,
@@ -179,23 +226,30 @@ struct Ctx<'a> {
     parts: Map<String, Value>,
 }
 
-impl Ctx<'_> {
+impl<'a> Ctx<'a> {
+    fn pick(&self, s: &Slot) -> Option<&'a Part> {
+        self.cat.find(self.ns, chosen_part(self.chosen, s))
+    }
+
     /// Does this sub-part, or anything it loads by default, change the engine?
     fn affects(&self, part: &Part, depth: usize) -> bool {
-        if part.kind.is_some() || depth > MAX_SLOT_DEPTH {
+        if depth > MAX_SLOT_DEPTH || part.kind.is_some() && !self.whole {
             return false;
         }
         let b = part.body();
+        if self.whole && !powertrain(&b).is_empty() {
+            return true;
+        }
         let engine = b.get(self.device).and_then(Value::as_object);
         engine.is_some_and(|o| o.keys().any(|k| !is_interface_key(k)))
             || SECTION_REFS.iter().any(|k| b.get(*k).is_some())
-            || slots(&b).iter().any(|s| self.cat.find(self.ns, &s.default).is_some_and(|c| self.affects(c, depth + 1)))
+            || slots(&b).iter().any(|s| self.pick(s).is_some_and(|c| self.affects(c, depth + 1)))
     }
 
     /// Point affected slots at private, physics-free copies of their defaults.
     fn neutralise(&mut self, body: &mut Value, depth: usize) {
         for s in slots(body) {
-            let Some(child) = self.cat.find(self.ns, &s.default) else { continue };
+            let Some(child) = self.pick(&s) else { continue };
             if !self.affects(child, depth) {
                 continue;
             }
@@ -226,6 +280,9 @@ impl Ctx<'_> {
             }
             for k in SECTION_REFS.iter().chain(&["vehicleController"]) {
                 o.remove(*k);
+            }
+            if self.whole {
+                strip_drivetrain(&mut b, self.device, &mut self.removed);
             }
             self.neutralise(&mut b, depth + 1);
             prune_variables(&mut b);
@@ -280,7 +337,18 @@ pub fn part_name(donor: &Donor, host: &Part) -> String {
     format!("engineng_{}__{}", crate::design::slug(&donor.id), host.name)
 }
 
+/// The part a configuration puts in a slot. An explicit "" means empty.
+pub fn chosen_part<'a>(chosen: &'a Map<String, Value>, s: &'a Slot) -> &'a str {
+    chosen.get(&s.name).and_then(Value::as_str).unwrap_or(&s.default)
+}
+
+/// Swap one component, leaving the rest of the drivetrain alone.
 pub fn graft(cat: &Catalog, host: &Part, donor: &Donor) -> Result<Graft, String> {
+    graft_with(cat, host, donor, false, &Map::new()).map(|g| g.0)
+}
+
+/// `whole` also removes every other powertrain device below the host part.
+pub fn graft_with(cat: &Catalog, host: &Part, donor: &Donor, whole: bool, chosen: &Map<String, Value>) -> Result<(Graft, Removed), String> {
     if host.kind != Some(donor.kind) {
         return Err(format!("{} is not a {} part.", host.display, donor.kind.label().to_lowercase()));
     }
@@ -294,10 +362,10 @@ pub fn graft(cat: &Catalog, host: &Part, donor: &Donor) -> Result<Graft, String>
         notes.push(n);
     };
     if host_type != donor.device_type {
-        return Ok(Graft {
+        return Ok((Graft {
             part: main, slot: String::new(), namespace: host.namespace.clone(), parts: Map::new(), fit: Fit::Unsupported,
             notes: vec![format!("Recipient is a {host_type}, donor is a {}. They need different shift logic and couplings.", donor.device_type)],
-        });
+        }, Removed::default()));
     }
     if inline.is_some_and(|o| o.as_object().is_some_and(|o| o.keys().any(|k| donor.props.contains_key(k)))) {
         caution("The recipient sets some values in its powertrain row, which may override the donor's.".into());
@@ -316,11 +384,14 @@ pub fn graft(cat: &Catalog, host: &Part, donor: &Donor) -> Result<Graft, String>
         caution("Gear count differs, so the shifter animation may not match.".into());
     }
 
-    let mut ctx = Ctx { cat, ns: &host.namespace, device: &device, main: &main, parts: Map::new() };
+    let mut ctx = Ctx { whole, chosen, removed: Removed::default(), cat, ns: &host.namespace, device: &device, main: &main, parts: Map::new() };
     if donor.kind == Kind::Engine {
+        if whole {
+            strip_drivetrain(&mut body, &device, &mut ctx.removed);
+        }
         ctx.neutralise(&mut body, 0);
     }
-    let mut parts = ctx.parts;
+    let (mut parts, removed) = (ctx.parts, ctx.removed);
 
     // Build the new device section: car-specific keys stay, physics change.
     let base = if donor.inherit { &old.props } else { body.get(&device).and_then(Value::as_object).unwrap_or(&old.props) };
@@ -368,5 +439,5 @@ pub fn graft(cat: &Catalog, host: &Part, donor: &Donor) -> Result<Graft, String>
     prune_variables(&mut body);
 
     parts.insert(main.clone(), body);
-    Ok(Graft { part: main, slot: host.slot_types[0].clone(), namespace: host.namespace.clone(), parts, fit, notes })
+    Ok((Graft { part: main, slot: host.slot_types[0].clone(), namespace: host.namespace.clone(), parts, fit, notes }, removed))
 }
